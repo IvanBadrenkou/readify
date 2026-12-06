@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Readify</title>
+<style>
+:root{--bg:#f6f4ef;--card:#fff;--fg:#1d2433;--muted:#5d6678;--line:#e1ddd2;--accent:#1f5fbf;--accent-fg:#fff;--ok:#1d7a46;--warn:#a86a00;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#141821;--card:#1d2330;--fg:#eceef4;--muted:#a3abbd;--line:#2c3446;--accent:#6ea2f0;--accent-fg:#0d1422;--ok:#5cc58a;--warn:#e0a63a;--bad:#f08a82}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:560px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 40px}
+h1{font-size:1.5rem;margin:8px 0 2px}h2{font-size:1.1rem;margin:0 0 10px}
+.sub{color:var(--muted);margin:0 0 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 14px}
+label{display:block;font-weight:600;margin:10px 0 4px}
+input,select{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+button{font:inherit;font-weight:600;padding:12px 16px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg);width:100%;margin-top:10px;cursor:pointer}
+button.sec{background:transparent;color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:10px}.row>*{flex:1;min-width:0}
+.thumbs{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.thumbs img{width:64px;height:84px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+.timer{font-size:2.4rem;font-weight:700;text-align:center;font-variant-numeric:tabular-nums;margin:6px 0}
+.hint{color:var(--muted);font-size:.9rem}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:8px}.bar>i{display:block;height:100%;width:0;background:var(--accent)}
+.status{margin-top:8px;font-size:.95rem}
+.verdict{font-size:1.25rem;font-weight:700}
+.green{color:var(--ok)}.yellow{color:var(--warn)}.red{color:var(--bad)}
+pre{white-space:pre-wrap;word-break:break-word;font:inherit;margin:8px 0}
+details{margin-top:10px}summary{cursor:pointer;color:var(--muted)}
+.tech{font-size:.85rem;color:var(--muted)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Readify</h1>
+  <p class="sub">Wersja testowa. Nagranie i zdjęcia zostają w tym telefonie i nigdzie nie są wysyłane.</p>
+
+  <section id="s-setup">
+    <h2>1. Zadanie</h2>
+    <label for="child">Imię dziecka</label>
+    <input id="child" autocomplete="off" placeholder="np. Kasia">
+    <div class="row">
+      <div><label for="target">Czytanie na głos (minuty)</label><input id="target" type="number" min="1" max="60" step="1" value="10"></div>
+      <div><label for="model">Model rozpoznawania</label>
+        <select id="model">
+          <option value="Xenova/whisper-small">dokładniejszy (ok. 250 MB)</option>
+          <option value="Xenova/whisper-base">szybszy (ok. 75 MB)</option>
+        </select></div>
+    </div>
+    <p class="hint">Przy pierwszym uruchomieniu telefon pobierze model rozpoznawania mowy. Zrób to przy Wi‑Fi. Później model jest już w pamięci telefonu.</p>
+  </section>
+
+  <section id="s-pages">
+    <h2>2. Zdjęcia stron</h2>
+    <p class="hint">Fotografuj po kolei, tak jak dziecko będzie czytać. Aparat prosto nad stroną, strona płasko, dobre światło. Zrób zdjęć na całe zadanie, zwykle 3–4 strony na 10 minut.</p>
+    <input id="photos" type="file" accept="image/*" multiple hidden>
+    <button class="sec" id="addPhoto">Dodaj zdjęcia stron</button>
+    <div class="thumbs" id="thumbs"></div>
+    <button id="runOcr" disabled>Rozpoznaj tekst stron</button>
+    <div class="status" id="ocrStatus"></div>
+    <details id="ocrBox" hidden><summary>Rozpoznany tekst (można poprawić)</summary>
+      <textarea id="pageText" rows="8" style="width:100%;font:inherit;margin-top:8px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px"></textarea></details>
+  </section>
+
+  <section id="s-read">
+    <h2>3. Czytanie</h2>
+    <div class="timer" id="timer">00:00</div>
+    <button id="rec" disabled>Start: czytam na głos</button>
+    <button class="sec" id="stop" hidden>Stop</button>
+    <label for="file" style="margin-top:14px">Albo wczytaj gotowe nagranie</label>
+    <input id="file" type="file" accept="audio/*,video/mp4,.m4a,.ogg,.opus">
+    <div class="status" id="recStatus"></div>
+  </section>
+
+  <section id="s-run" hidden>
+    <h2>4. Sprawdzenie</h2>
+    <button id="check">Sprawdź czytanie</button>
+    <div class="bar"><i id="pbar"></i></div>
+    <div class="status" id="chkStatus"></div>
+  </section>
+
+  <section id="s-res" hidden>
+    <h2>Raport dla rodzica</h2>
+    <div class="verdict" id="vTitle"></div>
+    <pre id="vBody"></pre>
+    <h2 style="margin-top:14px">Komunikat dla dziecka</h2>
+    <pre id="kid"></pre>
+    <details><summary>Dane techniczne</summary><pre class="tech" id="tech"></pre></details>
+    <button class="sec" id="exportCsv">Pobierz dziennik testu (CSV)</button>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

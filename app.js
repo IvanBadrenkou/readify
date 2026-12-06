@@ -1,0 +1,219 @@
+import { analyze, verdict, fmtDur } from "./logic.js";
+
+const $ = (id) => document.getElementById(id);
+const TRANSFORMERS = "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2";
+const TESSERACT = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+
+const state = { photos: [], audio: null /* Float32Array 16k */, audioSec: 0, asr: null, asrName: "", rec: null };
+
+// ---------- запоминание настроек ----------
+try {
+  $("child").value = localStorage.getItem("rf_child") || "";
+  $("target").value = localStorage.getItem("rf_target") || "10";
+  $("model").value = localStorage.getItem("rf_model") || $("model").value;
+} catch {}
+const save = () => { try {
+  localStorage.setItem("rf_child", $("child").value);
+  localStorage.setItem("rf_target", $("target").value);
+  localStorage.setItem("rf_model", $("model").value);
+} catch {} };
+["child", "target", "model"].forEach((i) => $(i).addEventListener("change", save));
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = src; s.onload = res; s.onerror = () => rej(new Error("Nie udało się pobrać biblioteki. Sprawdź internet."));
+    document.head.appendChild(s);
+  });
+}
+
+// ---------- 2. фото и OCR ----------
+$("addPhoto").onclick = () => $("photos").click();
+$("photos").onchange = (e) => {
+  for (const f of e.target.files) state.photos.push(f);
+  e.target.value = "";
+  const box = $("thumbs"); box.innerHTML = "";
+  state.photos.forEach((f) => { const im = new Image(); im.src = URL.createObjectURL(f); box.appendChild(im); });
+  $("runOcr").disabled = !state.photos.length;
+};
+
+async function prepCanvas(file) {
+  const bmp = await createImageBitmap(file);
+  const maxSide = 2200;
+  const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  const g = c.getContext("2d");
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  // серый + мягкая нормализация контраста
+  const d = g.getImageData(0, 0, c.width, c.height), p = d.data;
+  let lo = 255, hi = 0;
+  for (let i = 0; i < p.length; i += 4) {
+    const v = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+    p[i] = p[i + 1] = p[i + 2] = v; if (v < lo) lo = v; if (v > hi) hi = v;
+  }
+  const span = Math.max(1, hi - lo);
+  for (let i = 0; i < p.length; i += 4) { const v = ((p[i] - lo) / span) * 255; p[i] = p[i + 1] = p[i + 2] = v; }
+  g.putImageData(d, 0, 0);
+  return c;
+}
+
+$("runOcr").onclick = async () => {
+  $("runOcr").disabled = true;
+  const st = $("ocrStatus");
+  try {
+    st.textContent = "Ładuję rozpoznawanie tekstu…";
+    if (!window.Tesseract) await loadScript(TESSERACT);
+    const worker = await window.Tesseract.createWorker("pol", 1, {
+      logger: (m) => { if (m.status === "recognizing text") st.textContent = `Czytam stronę ${cur}/${state.photos.length}: ${Math.round(m.progress * 100)}%`; },
+    });
+    let cur = 0, text = "";
+    for (const f of state.photos) {
+      cur++;
+      const c = await prepCanvas(f);
+      const r = await worker.recognize(c);
+      text += r.data.text + "\n";
+    }
+    await worker.terminate();
+    $("pageText").value = text.trim();
+    $("ocrBox").hidden = false; $("ocrBox").open = true;
+    const n = text.split(/\s+/).filter(Boolean).length;
+    st.textContent = `Rozpoznano ok. ${n} słów. Jeśli tekst jest bardzo zniekształcony, zrób zdjęcia ponownie.`;
+    $("rec").disabled = false; $("s-run").hidden = false;
+  } catch (e) { st.textContent = "Błąd: " + e.message; }
+  $("runOcr").disabled = false;
+};
+
+// ---------- 3. запись ----------
+let tmr = null, t0 = 0;
+function tick() { const s = Math.floor((Date.now() - t0) / 1000); $("timer").textContent = String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); }
+
+async function decodeTo16k(arrayBuf) {
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  const buf = await ac.decodeAudioData(arrayBuf.slice(0));
+  ac.close();
+  const off = new OfflineAudioContext(1, Math.ceil(buf.duration * 16000), 16000);
+  const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
+  const out = await off.startRendering();
+  return out.getChannelData(0);
+}
+
+$("rec").onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } });
+    const chunks = [];
+    const mr = new MediaRecorder(stream);
+    mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    mr.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      clearInterval(tmr);
+      $("recStatus").textContent = "Przetwarzam nagranie…";
+      try {
+        const blob = new Blob(chunks, { type: mr.mimeType });
+        state.audio = await decodeTo16k(await blob.arrayBuffer());
+        state.audioSec = state.audio.length / 16000;
+        $("recStatus").textContent = `Nagranie gotowe: ${fmtDur(state.audioSec)}. Przejdź do sprawdzenia.`;
+        $("s-run").hidden = false;
+      } catch (e) { $("recStatus").textContent = "Nie udało się odczytać nagrania: " + e.message; }
+    };
+    mr.start(); state.rec = mr; t0 = Date.now(); tmr = setInterval(tick, 500);
+    $("rec").hidden = true; $("stop").hidden = false; $("recStatus").textContent = "Nagrywam. Czytaj na głos z książki.";
+  } catch (e) { $("recStatus").textContent = "Brak dostępu do mikrofonu: " + e.message; }
+};
+$("stop").onclick = () => { state.rec && state.rec.state !== "inactive" && state.rec.stop(); $("stop").hidden = true; $("rec").hidden = false; };
+
+$("file").onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  $("recStatus").textContent = "Przetwarzam plik…";
+  try {
+    state.audio = await decodeTo16k(await f.arrayBuffer());
+    state.audioSec = state.audio.length / 16000;
+    $("recStatus").textContent = `Plik gotowy: ${fmtDur(state.audioSec)}.`;
+    $("s-run").hidden = false;
+  } catch (er) { $("recStatus").textContent = "Nie udało się odczytać pliku: " + er.message + " (spróbuj nagrać w aplikacji)"; }
+};
+
+// ---------- 4. проверка ----------
+async function getAsr(modelName, onProg) {
+  if (state.asr && state.asrName === modelName) return state.asr;
+  const T = await import(TRANSFORMERS);
+  T.env.allowLocalModels = false;
+  state.asr = await T.pipeline("automatic-speech-recognition", modelName, {
+    progress_callback: (p) => { if (p.status === "progress") onProg(p); },
+  });
+  state.asrName = modelName;
+  return state.asr;
+}
+
+$("check").onclick = async () => {
+  const st = $("chkStatus"), bar = $("pbar");
+  const pageText = $("pageText").value.trim();
+  if (!pageText) { st.textContent = "Najpierw rozpoznaj tekst stron (krok 2)."; return; }
+  if (!state.audio) { st.textContent = "Najpierw nagraj czytanie (krok 3)."; return; }
+  $("check").disabled = true;
+  try {
+    st.textContent = "Pobieram model rozpoznawania mowy (tylko za pierwszym razem)…";
+    const asr = await getAsr($("model").value, (p) => { bar.style.width = Math.round(p.progress) + "%"; st.textContent = `Pobieram model: ${Math.round(p.progress)}%`; });
+    bar.style.width = "0%";
+    st.textContent = "Rozpoznaję mowę… To może potrwać kilka minut. Nie zamykaj strony.";
+    const t1 = Date.now();
+    const out = await asr(state.audio, {
+      language: "polish", task: "transcribe", return_timestamps: "word",
+      chunk_length_s: 30, stride_length_s: 5,
+    });
+    const spoken = (out.chunks || []).map((c) => ({ text: c.text, start: c.timestamp[0] ?? 0, end: c.timestamp[1] ?? c.timestamp[0] ?? 0 }));
+    st.textContent = `Gotowe (${Math.round((Date.now() - t1) / 1000)} s).`;
+    show(pageText, spoken, out.text || "");
+  } catch (e) { st.textContent = "Błąd: " + e.message; }
+  $("check").disabled = false;
+};
+
+const EMO = { green: "✅", yellow: "🟡", red: "❌" };
+const TITLE = { green: "Zadanie wykonane", yellow: "Zadanie wykonane częściowo", red: "Zadanie niewykonane" };
+let lastRow = null;
+
+function show(pageText, spoken, fullText) {
+  const target = Math.max(1, Number($("target").value) || 10);
+  const child = $("child").value.trim() || "Dziecko";
+  const res = analyze(pageText, spoken);
+  const v = verdict(res, target);
+  const counted = res.activeSec;
+  const lines = [`Zadanie: ${target} min czytania. Zaliczono: ${fmtDur(counted)} (${Math.round(v.ratio * 100)}%).`];
+  if (v.reasons.length) lines.push("Uwagi: " + v.reasons.join("; ") + ".");
+  if (v.code === "green") lines.push("Można odblokować dostęp.");
+  const left = Math.max(0, target - counted / 60);
+  const kid = v.code === "green" ? `Brawo! Przeczytał(a)ś ${fmtDur(counted)}, zadanie wykonane.`
+    : v.code === "yellow" && v.ratio >= 0.95 ? "Czas się zgadza, ale w nagraniu były przerwy lub dźwięki spoza tekstu. Spróbuj czytać bez rozpraszania."
+    : v.code === "yellow" ? `Zaliczono ${fmtDur(counted)} z ${target} min. Zostało ok. ${left.toFixed(1)} min.`
+    : "Na razie prawie nic nie zaliczono. Czytaj głośno i wyraźnie, dokładnie z tekstu strony.";
+  $("vTitle").textContent = `${EMO[v.code]} ${child}: ${TITLE[v.code]}`;
+  $("vTitle").className = "verdict " + v.code;
+  $("vBody").textContent = lines.join("\n");
+  $("kid").textContent = kid;
+  $("tech").textContent = [
+    `Słów na stronach: ${res.pageWords}, w nagraniu: ${res.spokenWords}`,
+    `Słów przeczytanych zgodnie z tekstem: ${res.readWords}`,
+    `Udział słów z tekstu: ${Math.round(res.precision * 100)}%`,
+    `Czas czytania: ${fmtDur(res.activeSec)} z ${fmtDur(state.audioSec)} nagrania`,
+    `Mowa spoza tekstu: ${Math.round(res.offSec)} s, najdłuższa przerwa: ${Math.round(res.longestPause)} s`,
+    res.speed ? `Tempo: ok. ${Math.round(res.speed)} słów/min (informacyjnie)` : "Tempo: za mało danych",
+    "", "Rozpoznana mowa:", fullText.trim(),
+  ].join("\n");
+  $("s-res").hidden = false; $("s-res").scrollIntoView({ behavior: "smooth" });
+
+  lastRow = [new Date().toISOString(), child, target, state.audioSec.toFixed(0), res.pageWords, res.spokenWords, res.readWords,
+    res.precision.toFixed(2), res.activeSec.toFixed(0), res.offSec.toFixed(0), res.longestPause.toFixed(0), v.code, Math.round(v.ratio * 100), $("model").value];
+  try {
+    const log = JSON.parse(localStorage.getItem("rf_log") || "[]"); log.push(lastRow);
+    localStorage.setItem("rf_log", JSON.stringify(log));
+  } catch {}
+}
+
+$("exportCsv").onclick = () => {
+  let log = []; try { log = JSON.parse(localStorage.getItem("rf_log") || "[]"); } catch {}
+  const head = ["data", "dziecko", "zadanie_min", "nagranie_s", "slow_na_stronach", "slow_w_nagraniu", "slow_przeczytane", "udzial_z_tekstu", "czas_czytania_s", "mowa_spoza_tekstu_s", "najdluzsza_przerwa_s", "wynik", "wykonanie_proc", "model"];
+  const csv = "﻿" + [head, ...log].map((r) => r.join(";")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "readify_dziennik.csv"; a.click();
+};
