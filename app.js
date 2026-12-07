@@ -1,4 +1,4 @@
-import { analyze, verdict, fmtDur } from "./logic.js";
+import { analyze, verdict, fmtDur, simpleVad, CFG } from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 const TRANSFORMERS = "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2";
@@ -173,6 +173,7 @@ $("check").onclick = async () => {
   if (!pageText) { st.textContent = "Najpierw rozpoznaj tekst stron (krok 2)."; return; }
   if (!state.audio) { st.textContent = "Najpierw nagraj czytanie (krok 3)."; return; }
   $("check").disabled = true;
+  await idb.set("autorun", true);
   try {
     st.textContent = "Pobieram model rozpoznawania mowy (tylko za pierwszym razem)…";
     const asr = await getAsr($("model").value, (p) => { bar.style.width = Math.round(p.progress) + "%"; st.textContent = `Pobieram model: ${Math.round(p.progress)}%`; });
@@ -188,7 +189,7 @@ $("check").onclick = async () => {
       st.textContent = `Rozpoznaję mowę: fragment ${c + 1} z ${total}. Nie zamykaj strony.`;
       bar.style.width = Math.round((c / total) * 100) + "%";
       const slice = state.audio.slice(c * CH, Math.min((c + 1) * CH, state.audio.length));
-      const out = await asr(slice, { language: "polish", task: "transcribe", return_timestamps: "word" });
+      const out = await asr(slice, { language: "polish", task: "transcribe", return_timestamps: "word", no_repeat_ngram_size: 4 });
       const off = c * 30;
       for (const w of out.chunks || []) {
         const a = w.timestamp[0] ?? 0, b = w.timestamp[1] ?? a;
@@ -197,12 +198,20 @@ $("check").onclick = async () => {
       part.text += " " + (out.text || "");
       part.done = c + 1;
       await idb.set("partial", part);
+      if (part.done < total && (part.done % 2 === 0 || /small/.test($("model").value))) {
+        // освобождаем память Safari: перезагружаем страницу, обработка продолжится сама
+        await idb.set("autorun", true);
+        st.textContent = "Odświeżam stronę, by zwolnić pamięć… Za chwilę obróbka ruszy sama.";
+        location.reload();
+        return;
+      }
     }
     bar.style.width = "100%";
     st.textContent = `Gotowe (${Math.round((Date.now() - t1) / 1000)} s).`;
+    idb.del("autorun");
     show(pageText, part.spoken, part.text);
     idb.del("partial");
-  } catch (e) { st.textContent = "Błąd: " + e.message; }
+  } catch (e) { idb.del("autorun"); st.textContent = "Błąd: " + e.message; }
   $("check").disabled = false;
 };
 
@@ -213,7 +222,7 @@ let lastRow = null;
 function show(pageText, spoken, fullText) {
   const target = Math.max(1, Number($("target").value) || 10);
   const child = $("child").value.trim() || "Dziecko";
-  const res = analyze(pageText, spoken);
+  const res = analyze(pageText, spoken, CFG, state.audio ? simpleVad(state.audio) : null);
   const v = verdict(res, target);
   const counted = res.activeSec;
   const lines = [`Zadanie: ${target} min czytania. Zaliczono: ${fmtDur(counted)} (${Math.round(v.ratio * 100)}%).`];
@@ -265,5 +274,10 @@ $("exportCsv").onclick = () => {
     $("recStatus").textContent = `Przywrócono zapisane nagranie: ${fmtDur(state.audioSec)}.`;
     if (partial && partial.done) $("chkStatus").textContent = `Przywrócono postęp: gotowe ${partial.done} fragmentów. Naciśnij „Sprawdź czytanie”, aby kontynuować.`;
     else if (text) $("chkStatus").textContent = "Dane przywrócone. Naciśnij „Sprawdź czytanie”.";
+    if (partial && partial.done && (await idb.get("autorun"))) {
+      const last = await idb.get("lastDone"), tries = (await idb.get("tries")) || 0;
+      if (last === partial.done && tries >= 3) { await idb.del("autorun"); $("chkStatus").textContent = "Obróbka zatrzymała się. Naciśnij „Sprawdź czytanie”."; }
+      else { await idb.set("tries", last === partial.done ? tries + 1 : 0); await idb.set("lastDone", partial.done); setTimeout(() => $("check").click(), 800); }
+    }
   }
 })();
