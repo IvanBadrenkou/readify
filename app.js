@@ -4,13 +4,30 @@ const $ = (id) => document.getElementById(id);
 const TRANSFORMERS = "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2";
 const TESSERACT = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
 
+// ---------- хранилище в телефоне (чтобы перезагрузка страницы ничего не стирала) ----------
+const idb = {
+  db: null,
+  async open() {
+    if (this.db) return this.db;
+    this.db = await new Promise((res, rej) => {
+      const r = indexedDB.open("readify", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv");
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    return this.db;
+  },
+  async get(k) { try { const db = await this.open(); return await new Promise((res) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); } catch { return undefined; } },
+  async set(k, v) { try { const db = await this.open(); await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = res; }); } catch {} },
+  async del(k) { try { const db = await this.open(); await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").delete(k); t.oncomplete = res; t.onerror = res; }); } catch {} },
+};
+
 const state = { photos: [], audio: null /* Float32Array 16k */, audioSec: 0, asr: null, asrName: "", rec: null };
 
 // ---------- запоминание настроек ----------
 try {
   $("child").value = localStorage.getItem("rf_child") || "";
   $("target").value = localStorage.getItem("rf_target") || "10";
-  $("model").value = localStorage.getItem("rf_model") || $("model").value;
+  $("model").value = "Xenova/whisper-base"; try { const m = localStorage.getItem("rf_model"); if (m) $("model").value = m; } catch {}
 } catch {}
 const save = () => { try {
   localStorage.setItem("rf_child", $("child").value);
@@ -76,6 +93,7 @@ $("runOcr").onclick = async () => {
     }
     await worker.terminate();
     $("pageText").value = text.trim();
+    idb.set("pageText", $("pageText").value);
     $("ocrBox").hidden = false; $("ocrBox").open = true;
     const n = text.split(/\s+/).filter(Boolean).length;
     st.textContent = `Rozpoznano ok. ${n} słów. Jeśli tekst jest bardzo zniekształcony, zrób zdjęcia ponownie.`;
@@ -83,6 +101,8 @@ $("runOcr").onclick = async () => {
   } catch (e) { st.textContent = "Błąd: " + e.message; }
   $("runOcr").disabled = false;
 };
+
+$("pageText").addEventListener("input", () => idb.set("pageText", $("pageText").value));
 
 // ---------- 3. запись ----------
 let tmr = null, t0 = 0;
@@ -112,6 +132,7 @@ $("rec").onclick = async () => {
         const blob = new Blob(chunks, { type: mr.mimeType });
         state.audio = await decodeTo16k(await blob.arrayBuffer());
         state.audioSec = state.audio.length / 16000;
+        idb.set("audio", state.audio); idb.del("partial");
         $("recStatus").textContent = `Nagranie gotowe: ${fmtDur(state.audioSec)}. Przejdź do sprawdzenia.`;
         $("s-run").hidden = false;
       } catch (e) { $("recStatus").textContent = "Nie udało się odczytać nagrania: " + e.message; }
@@ -128,6 +149,7 @@ $("file").onchange = async (e) => {
   try {
     state.audio = await decodeTo16k(await f.arrayBuffer());
     state.audioSec = state.audio.length / 16000;
+    idb.set("audio", state.audio); idb.del("partial");
     $("recStatus").textContent = `Plik gotowy: ${fmtDur(state.audioSec)}.`;
     $("s-run").hidden = false;
   } catch (er) { $("recStatus").textContent = "Nie udało się odczytać pliku: " + er.message + " (spróbuj nagrać w aplikacji)"; }
@@ -157,13 +179,29 @@ $("check").onclick = async () => {
     bar.style.width = "0%";
     st.textContent = "Rozpoznaję mowę… To może potrwać kilka minut. Nie zamykaj strony.";
     const t1 = Date.now();
-    const out = await asr(state.audio, {
-      language: "polish", task: "transcribe", return_timestamps: "word",
-      chunk_length_s: 30, stride_length_s: 5,
-    });
-    const spoken = (out.chunks || []).map((c) => ({ text: c.text, start: c.timestamp[0] ?? 0, end: c.timestamp[1] ?? c.timestamp[0] ?? 0 }));
+    // кусками по 30 с; после каждого куска результат сохраняется, поэтому после сбоя можно продолжить
+    const CH = 30 * 16000;
+    const total = Math.ceil(state.audio.length / CH);
+    let part = (await idb.get("partial")) || { done: 0, spoken: [], text: "" };
+    if (part.done >= total) part = { done: 0, spoken: [], text: "" };
+    for (let c = part.done; c < total; c++) {
+      st.textContent = `Rozpoznaję mowę: fragment ${c + 1} z ${total}. Nie zamykaj strony.`;
+      bar.style.width = Math.round((c / total) * 100) + "%";
+      const slice = state.audio.slice(c * CH, Math.min((c + 1) * CH, state.audio.length));
+      const out = await asr(slice, { language: "polish", task: "transcribe", return_timestamps: "word" });
+      const off = c * 30;
+      for (const w of out.chunks || []) {
+        const a = w.timestamp[0] ?? 0, b = w.timestamp[1] ?? a;
+        part.spoken.push({ text: w.text, start: a + off, end: b + off });
+      }
+      part.text += " " + (out.text || "");
+      part.done = c + 1;
+      await idb.set("partial", part);
+    }
+    bar.style.width = "100%";
     st.textContent = `Gotowe (${Math.round((Date.now() - t1) / 1000)} s).`;
-    show(pageText, spoken, out.text || "");
+    show(pageText, part.spoken, part.text);
+    idb.del("partial");
   } catch (e) { st.textContent = "Błąd: " + e.message; }
   $("check").disabled = false;
 };
@@ -217,3 +255,15 @@ $("exportCsv").onclick = () => {
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
   a.download = "readify_dziennik.csv"; a.click();
 };
+
+// ---------- восстановление после перезагрузки страницы ----------
+(async () => {
+  const [text, audio, partial] = await Promise.all([idb.get("pageText"), idb.get("audio"), idb.get("partial")]);
+  if (text) { $("pageText").value = text; $("ocrBox").hidden = false; $("rec").disabled = false; $("s-run").hidden = false; }
+  if (audio && audio.length) {
+    state.audio = audio; state.audioSec = audio.length / 16000; $("s-run").hidden = false;
+    $("recStatus").textContent = `Przywrócono zapisane nagranie: ${fmtDur(state.audioSec)}.`;
+    if (partial && partial.done) $("chkStatus").textContent = `Przywrócono postęp: gotowe ${partial.done} fragmentów. Naciśnij „Sprawdź czytanie”, aby kontynuować.`;
+    else if (text) $("chkStatus").textContent = "Dane przywrócone. Naciśnij „Sprawdź czytanie”.";
+  }
+})();
